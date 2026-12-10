@@ -1,4 +1,3 @@
-jahelwsl@Jacks-Laptop:~/UWBmaptest$ cat WorkingBaseRoom.py
 import serial
 import re
 import requests
