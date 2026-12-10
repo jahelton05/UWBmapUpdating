@@ -1,0 +1,148 @@
+import serial
+import re
+import requests
+import numpy as np
+import time
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ==============================================================================
+# CONFIGURATION
+# ==============================================================================
+SERIAL_PORT = "/dev/ttyUSB1"
+BAUD_RATE = 115200
+RENDER_URL = "https://autochairmap.onrender.com/api/location"
+
+# 1. ANCHOR 1 MAP BASE (Top-Right on evansmap.png)
+ANCHOR_1_MAP_X = 116.00
+ANCHOR_1_MAP_Y = 71.00
+
+# 2. DRAWN ROOM BOUNDS ON evansmap.png
+# Top-Right: (116.0, 71.0) | Bottom-Left: (95.5, 58.0)
+MAP_ROOM_WIDTH = 20.50     # 116.0 - 95.5
+MAP_ROOM_HEIGHT = 13.00    # 71.0 - 58.0
+
+# 3. PHYSICAL MAX MOVEMENTS RECORDED AT WALLS
+REAL_MAX_X = 7.40          # UWB raw_x at far left wall
+REAL_MAX_Y = 4.99          # UWB raw_y at bottom wall
+
+# Visual Scaling Multipliers
+SCALE_X = MAP_ROOM_WIDTH / REAL_MAX_X      # ~2.77x scale
+SCALE_Y = MAP_ROOM_HEIGHT / REAL_MAX_Y     # ~2.60x scale
+
+# Height difference between elevated anchors and handheld tag (meters)
+HEIGHT_DIFF_METERS = 1.0
+
+# Local UWB Anchor layout relative to Anchor 1 (0,0)
+ANCHORS_LOCAL = np.array([
+    [0.0, 0.0],       # Anchor 1 (Origin)
+    [7.671, 0.0],     # Anchor 2
+    [7.671, 4.4],     # Anchor 3
+    [0.0, 4.4]        # Anchor 4
+])
+
+# Filtering & Safety Thresholds
+MAX_VALID_RANGE = 15.0
+ALPHA = 0.15
+DEADBAND_METERS = 0.08
+POST_INTERVAL_SEC = 0.2
+
+def solve_2d_trilateration(distances, anchor_positions):
+    """Linear least-squares 2D trilateration."""
+    try:
+        A, b = [], []
+        x0, y0 = anchor_positions[0]
+        r0 = distances[0]
+        for i in range(1, len(anchor_positions)):
+            xi, yi = anchor_positions[i]
+            ri = distances[i]
+            if ri is None or r0 is None:
+                return None, None
+            A.append([xi - x0, yi - y0])
+            b.append(0.5 * (r0**2 - ri**2 + xi**2 + yi**2 - x0**2 - y0**2))
+
+        pos, _, _, _ = np.linalg.lstsq(A, b, rcond=-1)
+        return float(pos[0]), float(pos[1])
+    except Exception as e:
+        print("trilateration error: {}: {}".format(type(e).__name__, e), flush=True)
+        return None, None
+
+def listen_and_stream():
+    try:
+        ser = serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=1)
+        print(f"Listening to UWB Tag on {SERIAL_PORT}...")
+        print(f"Scaling set -> X: {SCALE_X:.2f}x | Y: {SCALE_Y:.2f}x")
+    except Exception as e:
+        print(f"Failed to open port: {e}")
+        return
+
+    filtered_x, filtered_y = None, None
+    last_post_time=0
+
+    while True:
+        try:
+            line = ser.readline().decode('utf-8', errors='ignore').strip()
+            #if line:
+                #print(f"RAW: {line}") #debug line
+
+            if "d:" in line:
+                pairs = dict(re.findall(r"(\w+)=([\d.]+)", line))
+                ids=["81", "82", "83", "84"]
+                if not all(k in pairs for k in ids):
+                    continue
+                ranges_3d=[float(pairs[k])for k in ids]
+
+                if len(ranges_3d) == 4 and not any(r > MAX_VALID_RANGE or r <= 0.0 for r in ranges_3d):
+
+                    # 1. Convert 3D slant ranges to 2D horizontal ranges
+                    ranges_2d = []
+                    for r in ranges_3d:
+                        r_2d = np.sqrt(r**2 - HEIGHT_DIFF_METERS**2) if r > HEIGHT_DIFF_METERS else 0.1
+                        ranges_2d.append(r_2d)
+
+                    # 2. Solve 2D position relative to Anchor 1
+                    raw_x, raw_y = solve_2d_trilateration(ranges_2d, ANCHORS_LOCAL)
+                    #print(f"Calculated position: X={raw_x}, Y={raw_y}", flush=True)
+                    if raw_x is None or raw_y is None:
+                        continue
+                    # 3. Translate directly from Anchor 1 Map Base (116, 71)
+                    target_x = ANCHOR_1_MAP_X - (raw_x * SCALE_X)
+                    target_y = ANCHOR_1_MAP_Y - (raw_y * SCALE_Y)
+
+                    # 4. Deadband & EMA Filtering
+                    if filtered_x is None or filtered_y is None:
+                        filtered_x, filtered_y = target_x, target_y
+                    else:
+                        dist_moved = np.sqrt((target_x - filtered_x)**2 + (target_y - filtered_y)**2)
+                        if dist_moved > DEADBAND_METERS:
+                            filtered_x = (ALPHA * target_x) + ((1 - ALPHA) * filtered_x)
+                            filtered_y = (ALPHA * target_y) + ((1 - ALPHA) * filtered_y)
+
+
+                    current_time=time.time()
+                    if (current_time-last_post_time)>=POST_INTERVAL_SEC:
+                        #print(f"UWB Pos: ({raw_x:.2f}m, {raw_y:.2f}m) -> Map Coords: X={filtered_x:.2f}m, Y={filtered_y:.2f}m", flush=True)
+                        last_post_time=current_time
+                        payload = {
+                            "x": round(filtered_x, 2),
+                            "y": round(filtered_y, 2),
+                            "heading": 0.0
+                        }
+
+
+                        try:
+                            #print(f"ATTEMPTING POST: {payload}", flush=True)
+                            resp = requests.post(RENDER_URL, json=payload, timeout=2.0, verify=False)
+                            if resp.status_code!=200:
+                                print(f"HTTP error {resp.status_code}: {resp.text}")
+                        except Exception as req_err:
+                            print(f"POST Error: {req_err}", flush=True)
+
+
+        except Exception as e:
+            print(f"Stream error: {e}")
+
+
+if __name__ == "__main__":
+    listen_and_stream()
